@@ -6,7 +6,7 @@ import json
 import httpx
 import pytest
 
-from app import _NIGHTS, app
+from app import NIGHTS, app
 
 
 def _start_event(session_id: str = "S-VAL-1") -> dict:
@@ -67,9 +67,9 @@ def _transfer_event(session_id: str = "S-VAL-1", seq: int = 2) -> dict:
 
 @pytest.fixture(autouse=True)
 def _clear_state():
-    _NIGHTS.clear()
+    NIGHTS.clear()
     yield
-    _NIGHTS.clear()
+    NIGHTS.clear()
 
 
 async def _post_raw(raw: bytes, headers: dict[str, str] | None = None) -> httpx.Response:
