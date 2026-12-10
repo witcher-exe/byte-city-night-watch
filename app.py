@@ -8,6 +8,7 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
+from engine import process_event
 from night import Night, ProcessFn
 from validate import ValidationError, parse_json_body, validate_event
 
@@ -15,12 +16,7 @@ load_dotenv()
 
 NIGHTS: dict[str, Night] = {}
 
-
-async def _default_process_event(_night: Night, _event: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-    return 200, {"decision": "ACK", "reason_codes": ["NONE"], "matched_rules": [], "actions": []}
-
-
-_PROCESS_FN: ProcessFn = _default_process_event
+_PROCESS_FN: ProcessFn = process_event
 
 
 def set_process_fn(fn: ProcessFn) -> None:
