@@ -5,22 +5,15 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable
 from typing import Any
 
+from compiler import compile_ruleset
 from features import compute_facts_dict, resolve_fact
 from night import Night, parse_ts_epoch
 from rules import evaluate_ruleset, extract_live_rule_facts, sort_compiled_rules
-from validate import MONEY_IN_TYPES, MONEY_TYPES
+from validate import MONEY_IN_TYPES, MONEY_TYPES, sanitize_event
 
 CompileFn = Callable[[dict[str, Any]], Awaitable[list[dict[str, Any]] | None]]
 
-
-async def _no_rules_compile(ruleset: dict[str, Any]) -> list[dict[str, Any]] | None:
-    """Default fallback compiler returning empty rules only if rules list is empty."""
-    if not ruleset.get("rules"):
-        return []
-    return None
-
-
-_COMPILE_FN: CompileFn = _no_rules_compile
+_COMPILE_FN: CompileFn = compile_ruleset
 
 
 def set_compile_fn(fn: CompileFn) -> None:
@@ -82,9 +75,10 @@ async def _handle_ruleset_compile(night: Night, rules_obj: dict[str, Any], is_st
 
     sorted_rules = sort_compiled_rules(compiled)
     night.ruleset_compiled = sorted_rules
+    default_obj = rules_obj.get("default") or {}
     night.ruleset_default = {
-        "decision": rules_obj["default"]["decision"],
-        "reason": rules_obj["default"]["reason"],
+        "decision": default_obj.get("decision", "APPROVE"),
+        "reason": default_obj.get("reason", "NONE"),
     }
     night.live_rule_facts = extract_live_rule_facts(sorted_rules)
     return True
@@ -200,6 +194,7 @@ def _process_money_event(night: Night, event: dict[str, Any]) -> tuple[int, dict
 
 async def process_event(night: Night, event: dict[str, Any]) -> tuple[int, dict[str, Any]]:
     """Process a single validated event strictly in seq order."""
+    event = sanitize_event(event)
     event["_epoch"] = parse_ts_epoch(event["ts"])
     ev_type: str = event["type"]
 

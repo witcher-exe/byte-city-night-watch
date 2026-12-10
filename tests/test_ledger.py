@@ -201,3 +201,56 @@ async def test_pipeline_capacity_internal_verdicts_and_freeze():
         r11 = (await client.post("/decide", json=tx11)).json()
         assert r11["decision"] == "DECLINE"
         assert r11["facts"]["counterparty.confirmed_fraud"] is True
+
+
+async def test_unlisted_extra_fields_ignored_on_events():
+    """Unlisted fields on an event type (e.g. geo/device_id on BILL_PAY) must be ignored cleanly."""
+    async def test_compiler(ruleset: dict):
+        return [{
+            "id": "R-GEO-DEV",
+            "priority": 10,
+            "enabled": True,
+            "when": {
+                "any": [
+                    {"fact": "txn.geo_is_home", "op": "eq", "value": True},
+                    {"fact": "f.dev_big_60m", "op": "gte", "value": 0},
+                ]
+            },
+            "then": {"decision": "HOLD", "reason": "MULE_ACTIVITY", "freeze": False},
+            "stop": True,
+        }]
+
+    engine.set_compile_fn(test_compiler)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        start = {
+            "session_id": "S-EXT", "seq": 1, "type": "SESSION_START",
+            "ts": "2026-12-10T22:00:00+06:00", "received_at": "2026-12-10T22:00:00+06:00",
+            "extra_top_level": "ignore-me",
+            "config": {
+                "night_start": "2026-12-10T22:00:00+06:00",
+                "night_end": "2026-12-11T04:00:00+06:00",
+                "hold_capacity_per_hour": 5, "gap_timeout_ms": 1500,
+                "accounts": [{"account_id": "A-1", "customer_id": "C-1", "balance": 50000}],
+                "rules": {
+                    "version": "R-1",
+                    "default": {"decision": "APPROVE", "reason": "NONE"},
+                    "rules": [{"id": "R-GEO-DEV", "priority": 10, "enabled": True, "text": "x"}],
+                },
+            },
+        }
+        assert (await client.post("/decide", json=start)).status_code == 200
+
+        # BILL_PAY does NOT list geo or device_id; inject them as unlisted fields
+        bp = {
+            "session_id": "S-EXT", "seq": 2, "type": "BILL_PAY",
+            "ts": "2026-12-10T22:05:00+06:00", "received_at": "2026-12-10T22:05:00+06:00",
+            "customer": _cust(""), "account_id": "A-1", "amount": 1000, "biller_category": "",
+            "geo": "Dhaka", "device_id": "D-INJECTED",
+        }
+        r = await client.post("/decide", json=bp)
+        assert r.status_code == 200
+        body = r.json()
+        assert body["decision"] == "APPROVE"
+        assert body["facts"]["txn.geo_is_home"] is None
+        assert body["facts"]["f.dev_big_60m"] is None

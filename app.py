@@ -7,7 +7,9 @@ from dotenv import load_dotenv
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+import httpx
 
+from compiler import set_http_client
 from engine import process_event
 from night import Night, ProcessFn
 from validate import ValidationError, parse_json_body, validate_event
@@ -28,7 +30,13 @@ def set_process_fn(fn: ProcessFn) -> None:
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     """Manage shared HTTP client lifecycle."""
-    yield
+    client = httpx.AsyncClient(timeout=httpx.Timeout(connect=3.0, read=6.5, write=3.0, pool=3.0))
+    set_http_client(client)
+    try:
+        yield
+    finally:
+        set_http_client(None)
+        await client.aclose()
 
 
 app = FastAPI(title="Byte City Night Watch", version="1.0.0", lifespan=lifespan)

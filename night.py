@@ -51,10 +51,11 @@ class Night:
         self.processed_transfers: dict[int, str] = {}
 
         # Live ruleset state
-        rules_obj = config["rules"]
+        rules_obj = config.get("rules", {})
+        default_obj = rules_obj.get("default") or {}
         self.ruleset_default: dict[str, str] = {
-            "decision": rules_obj["default"]["decision"],
-            "reason": rules_obj["default"]["reason"],
+            "decision": default_obj.get("decision", "APPROVE"),
+            "reason": default_obj.get("reason", "NONE"),
         }
         self.ruleset_compiled: list[dict[str, Any]] = []
         self.live_rule_facts: list[str] = []

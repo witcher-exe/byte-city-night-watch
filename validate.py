@@ -127,7 +127,7 @@ def _req_ts(obj: dict[str, Any], key: str) -> str:
 
 def _validate_customer(event: dict[str, Any]) -> None:
     cust = _req_dict(event, "customer")
-    _req_str(cust, "id", non_empty=True)
+    _req_str(cust, "id", non_empty=False)
     _req_enum(cust, "segment", SEGMENTS)
     _req_enum(cust, "age_band", AGE_BANDS)
     _req_int(cust, "account_age_days", min_val=0)
@@ -138,7 +138,7 @@ def _validate_customer(event: dict[str, Any]) -> None:
 
 def _validate_counterparty(event: dict[str, Any]) -> dict[str, Any]:
     cp = _req_dict(event, "counterparty")
-    _req_str(cp, "account_id", non_empty=True)
+    _req_str(cp, "account_id", non_empty=False)
     _req_str(cp, "bank", non_empty=False)
     _req_str(cp, "name", non_empty=False)
     if "first_seen" not in cp:
@@ -156,14 +156,14 @@ def _validate_counterparty(event: dict[str, Any]) -> dict[str, Any]:
 
 def _validate_beneficiary(event: dict[str, Any]) -> None:
     ben = _req_dict(event, "beneficiary")
-    _req_str(ben, "account_id", non_empty=True)
+    _req_str(ben, "account_id", non_empty=False)
     _req_str(ben, "bank", non_empty=False)
     _req_str(ben, "name", non_empty=False)
 
 
 def _validate_merchant(event: dict[str, Any]) -> None:
     merch = _req_dict(event, "merchant")
-    _req_str(merch, "id", non_empty=True)
+    _req_str(merch, "id", non_empty=False)
     _req_str(merch, "category", non_empty=False)
     _req_str(merch, "country", non_empty=False)
 
@@ -230,28 +230,28 @@ def validate_event(event: dict[str, Any], nights: dict[str, Any]) -> None:
         _validate_customer(event)
         _req_str(event, "account_id", non_empty=True)
         _req_int(event, "amount", min_val=1)
-        _req_str(event, "card_id", non_empty=True)
+        _req_str(event, "card_id", non_empty=False)
         _validate_merchant(event)
         _req_enum(event, "entry_mode", ENTRY_MODES)
     elif ev_type == "DEVICE_CHANGE":
         _validate_customer(event)
-        _req_str(event, "old_device_id", non_empty=True)
-        _req_str(event, "new_device_id", non_empty=True)
+        _req_str(event, "old_device_id", non_empty=False)
+        _req_str(event, "new_device_id", non_empty=False)
     elif ev_type == "LOGIN":
         _validate_customer(event)
-        _req_str(event, "device_id", non_empty=True)
+        _req_str(event, "device_id", non_empty=False)
         _req_str(event, "geo", non_empty=False)
         _req_bool(event, "success")
     elif ev_type == "MFS_CASHOUT":
         _validate_customer(event)
         _req_str(event, "account_id", non_empty=True)
         _req_int(event, "amount", min_val=1)
-        _req_str(event, "agent_id", non_empty=True)
+        _req_str(event, "agent_id", non_empty=False)
         _req_str(event, "geo", non_empty=False)
         _validate_optional_memo(event)
     elif ev_type == "PASSWORD_RESET":
         _validate_customer(event)
-        _req_str(event, "device_id", non_empty=True)
+        _req_str(event, "device_id", non_empty=False)
         _req_str(event, "method", non_empty=False)
     elif ev_type == "REMITTANCE_IN":
         _validate_customer(event)
@@ -270,7 +270,7 @@ def validate_event(event: dict[str, Any], nights: dict[str, Any]) -> None:
         _req_str(event, "account_id", non_empty=True)
         _req_int(event, "amount", min_val=1)
         _req_enum(event, "rail", RAILS)
-        _req_str(event, "device_id", non_empty=True)
+        _req_str(event, "device_id", non_empty=False)
         _req_str(event, "geo", non_empty=False)
         _validate_counterparty(event)
         _validate_optional_memo(event)
@@ -287,3 +287,52 @@ def validate_event(event: dict[str, Any], nights: dict[str, Any]) -> None:
             cp_acct = event["counterparty"]["account_id"]
             if cp_acct not in night.accounts:
                 raise ValidationError(400, "UNKNOWN_ACCOUNT")
+
+
+_ENVELOPE_KEYS = ("session_id", "seq", "type", "ts", "received_at")
+_CUSTOMER_KEYS = ("id", "segment", "age_band", "account_age_days", "last_active_days", "avg_monthly_out", "home_geo")
+_COUNTERPARTY_KEYS = ("account_id", "bank", "name", "first_seen")
+_BENEFICIARY_KEYS = ("account_id", "bank", "name")
+_MERCHANT_KEYS = ("id", "category", "country")
+_CONFIG_KEYS = ("night_start", "night_end", "hold_capacity_per_hour", "gap_timeout_ms", "accounts", "rules")
+
+_TYPE_ALLOWED_FIELDS: dict[str, tuple[str, ...]] = {
+    "ANALYST_VERDICT": ("ref_seq", "verdict"),
+    "BENEFICIARY_ADD": ("customer", "beneficiary"),
+    "BILL_PAY": ("customer", "account_id", "amount", "biller_category"),
+    "CARD_TXN": ("customer", "account_id", "amount", "card_id", "merchant", "entry_mode"),
+    "DEVICE_CHANGE": ("customer", "old_device_id", "new_device_id"),
+    "LOGIN": ("customer", "device_id", "geo", "success"),
+    "MFS_CASHOUT": ("customer", "account_id", "amount", "agent_id", "geo", "memo"),
+    "PASSWORD_RESET": ("customer", "device_id", "method"),
+    "REMITTANCE_IN": ("customer", "account_id", "amount", "source_country"),
+    "RULES_UPDATE": ("rules",),
+    "SALARY_CREDIT": ("customer", "account_id", "amount", "source"),
+    "SESSION_END": (),
+    "SESSION_START": ("config",),
+    "SIM_SWAP": ("customer",),
+    "TRANSFER": ("customer", "account_id", "amount", "rail", "device_id", "geo", "counterparty", "memo"),
+}
+
+
+def sanitize_event(event: dict[str, Any]) -> dict[str, Any]:
+    """Strip any unlisted fields (Problem Statement §7.2: ignore them)."""
+    ev_type = event["type"]
+    clean: dict[str, Any] = {k: event[k] for k in _ENVELOPE_KEYS if k in event}
+    for k in _TYPE_ALLOWED_FIELDS.get(ev_type, ()):
+        if k not in event:
+            continue
+        val = event[k]
+        if k == "customer" and type(val) is dict:
+            clean[k] = {sk: val[sk] for sk in _CUSTOMER_KEYS if sk in val}
+        elif k == "counterparty" and type(val) is dict:
+            clean[k] = {sk: val[sk] for sk in _COUNTERPARTY_KEYS if sk in val}
+        elif k == "beneficiary" and type(val) is dict:
+            clean[k] = {sk: val[sk] for sk in _BENEFICIARY_KEYS if sk in val}
+        elif k == "merchant" and type(val) is dict:
+            clean[k] = {sk: val[sk] for sk in _MERCHANT_KEYS if sk in val}
+        elif k == "config" and type(val) is dict:
+            clean[k] = {sk: val[sk] for sk in _CONFIG_KEYS if sk in val}
+        else:
+            clean[k] = val
+    return clean
