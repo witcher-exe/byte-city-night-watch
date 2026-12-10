@@ -60,12 +60,25 @@ def _build_explanation(
     return f"{base}."
 
 
-async def _handle_ruleset_compile(night: Night, rules_obj: dict[str, Any], is_start: bool) -> bool:
+async def _handle_ruleset_compile(
+    night: Night,
+    rules_obj: dict[str, Any],
+    is_start: bool,
+    *,
+    compile_deadline: float | None = None,
+    meta_out: dict[str, Any] | None = None,
+) -> bool:
     enabled_rules = [r for r in rules_obj.get("rules", []) if r.get("enabled", True)]
     if not enabled_rules:
         compiled: list[dict[str, Any]] = []
+        if meta_out is not None:
+            meta_out["path"] = "empty"
+            meta_out["compile_ms"] = 0.0
     else:
-        compiled_res = await _COMPILE_FN(rules_obj)
+        if _COMPILE_FN is compile_ruleset:
+            compiled_res = await compile_ruleset(rules_obj, deadline_ts=compile_deadline, stats_out=meta_out)
+        else:
+            compiled_res = await _COMPILE_FN(rules_obj)
         if compiled_res is None:
             if is_start:
                 night.ruleset_compiled = []
@@ -192,21 +205,31 @@ def _process_money_event(night: Night, event: dict[str, Any]) -> tuple[int, dict
     }
 
 
-async def process_event(night: Night, event: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+async def process_event(
+    night: Night,
+    event: dict[str, Any],
+    *,
+    compile_deadline: float | None = None,
+    meta_out: dict[str, Any] | None = None,
+) -> tuple[int, dict[str, Any]]:
     """Process a single validated event strictly in seq order."""
     event = sanitize_event(event)
     event["_epoch"] = parse_ts_epoch(event["ts"])
     ev_type: str = event["type"]
 
     if ev_type == "SESSION_START":
-        ok = await _handle_ruleset_compile(night, event["config"]["rules"], is_start=True)
+        ok = await _handle_ruleset_compile(
+            night, event["config"]["rules"], is_start=True, compile_deadline=compile_deadline, meta_out=meta_out
+        )
         night.history.append(event)
         if not ok:
             return 422, {"error": "COMPILATION_FAILED"}
         return _ack_response()
 
     if ev_type == "RULES_UPDATE":
-        ok = await _handle_ruleset_compile(night, event["rules"], is_start=False)
+        ok = await _handle_ruleset_compile(
+            night, event["rules"], is_start=False, compile_deadline=compile_deadline, meta_out=meta_out
+        )
         night.history.append(event)
         if not ok:
             return 422, {"error": "COMPILATION_FAILED"}
@@ -232,3 +255,6 @@ async def process_event(night: Night, event: dict[str, Any]) -> tuple[int, dict[
     # LOGIN, DEVICE_CHANGE, SIM_SWAP, PASSWORD_RESET, SESSION_END
     night.history.append(event)
     return _ack_response()
+
+
+process_event.__accepts_meta__ = True  # type: ignore[attr-defined]

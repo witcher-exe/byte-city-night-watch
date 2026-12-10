@@ -12,7 +12,7 @@ from typing import Any
 
 import httpx
 
-from fallback_parser import compile_rule_fallback
+from fallback_parser import compile_rule_fallback, try_compile_strict
 
 VALID_DECISIONS = frozenset({"APPROVE", "HOLD", "DECLINE"})
 VALID_REASONS = frozenset({
@@ -107,7 +107,7 @@ OPERATORS:
 - in ("is one of"), not_in ("is none of", EVEN FOR A SINGLE ELEMENT like "is none of these: \\"BD\\"" -> not_in ["BD"])
 - contains_any ("contains any of these, ignoring case: ...")
 - is_missing ("is missing or null", set "value": null)
-- Empty list: "one of an empty list of values" -> {"fact": ..., "op": "in", "value": []}
+- Empty list: "one of an empty list of values" -> {"fact": ..., "op": "in", "value": []}; "none of an empty list of values" -> {"fact": ..., "op": "not_in", "value": []}; "contains any of an empty list of strings" -> {"fact": ..., "op": "contains_any", "value": []}
 
 STRICT CONVENTIONS (§1.7):
 1. Preserve exact JSON types when explicitly stated: "the number 1" -> 1, "the string \\"7000\\"" -> "7000", booleans -> true/false.
@@ -433,7 +433,10 @@ async def _call_openai_compat(
 
 
 async def _compile_batch_with_cascade(
-    client: httpx.AsyncClient, rules_batch: list[dict[str, Any]], deadline_s: float = 6.8
+    client: httpx.AsyncClient,
+    rules_batch: list[dict[str, Any]],
+    deadline_s: float = 4.0,
+    stats: dict[str, Any] | None = None,
 ) -> dict[str, dict[str, Any]] | None:
     keys = _get_gemini_keys()
     models = _get_gemini_models()
@@ -480,19 +483,21 @@ async def _compile_batch_with_cascade(
             )
         )
 
-    if attempts:
+    if attempts and deadline_s > 0.15:
         end_time = time.monotonic() + deadline_s
         t1 = asyncio.create_task(attempts[0]())
         tasks: list[asyncio.Task[dict[str, dict[str, Any]]]] = [t1]
         next_idx = 1
 
-        first_wait = min(3.2, max(0.05, end_time - time.monotonic()))
+        first_wait = min(2.4, max(0.05, end_time - time.monotonic()))
         done, _ = await asyncio.wait(tasks, timeout=first_wait, return_when=asyncio.FIRST_COMPLETED)
         for d in done:
             if not d.cancelled() and d.exception() is None:
                 for t in tasks:
                     if t is not d and not t.done():
                         t.cancel()
+                if stats is not None:
+                    stats["llm_calls"] = stats.get("llm_calls", 0) + 1
                 return d.result()
 
         while time.monotonic() < end_time:
@@ -502,6 +507,8 @@ async def _compile_batch_with_cascade(
                     for o in tasks:
                         if o is not t and not o.done():
                             o.cancel()
+                    if stats is not None:
+                        stats["llm_calls"] = stats.get("llm_calls", 0) + 1
                     return res
 
             pending = [t for t in tasks if not t.done()]
@@ -518,13 +525,15 @@ async def _compile_batch_with_cascade(
             rem = end_time - time.monotonic()
             if rem <= 0:
                 break
-            done, _ = await asyncio.wait(pending, timeout=min(2.5, max(0.05, rem)), return_when=asyncio.FIRST_COMPLETED)
+            done, _ = await asyncio.wait(pending, timeout=min(1.5, max(0.05, rem)), return_when=asyncio.FIRST_COMPLETED)
             for d in done:
                 if not d.cancelled() and d.exception() is None:
                     res = d.result()
                     for t in tasks:
                         if t is not d and not t.done():
                             t.cancel()
+                    if stats is not None:
+                        stats["llm_calls"] = stats.get("llm_calls", 0) + 1
                     return res
 
         for t in tasks:
@@ -533,14 +542,31 @@ async def _compile_batch_with_cascade(
 
     if os.getenv("DISABLE_FALLBACK_PARSER") == "1":
         return None
+    if stats is not None:
+        stats["fallback_hits"] = stats.get("fallback_hits", 0) + len(rules_batch)
     print("[compiler] falling back to deterministic parser", file=sys.stderr)
     return {r["id"]: compile_rule_fallback(r["text"]) for r in rules_batch}
 
 
-async def compile_ruleset(ruleset: dict[str, Any]) -> list[dict[str, Any]] | None:
-    """Compile all enabled rules in a ruleset, using cache + in-flight dedup + batched LLM calls."""
+async def compile_ruleset(
+    ruleset: dict[str, Any],
+    *,
+    deadline_ts: float | None = None,
+    stats_out: dict[str, Any] | None = None,
+) -> list[dict[str, Any]] | None:
+    """Compile enabled rules: text cache -> strict local parser -> batched LLM under shared deadline."""
+    t_start = time.monotonic()
+    stats = stats_out if stats_out is not None else {}
+    stats.setdefault("cache_hits", 0)
+    stats.setdefault("local_hits", 0)
+    stats.setdefault("inflight_hits", 0)
+    stats.setdefault("llm_calls", 0)
+    stats.setdefault("fallback_hits", 0)
+
     enabled_rules = [r for r in ruleset.get("rules", []) if r.get("enabled", True)]
     if not enabled_rules:
+        stats["path"] = "empty"
+        stats["compile_ms"] = 0.0
         return []
 
     loop = asyncio.get_running_loop()
@@ -553,13 +579,23 @@ async def compile_ruleset(ruleset: dict[str, Any]) -> list[dict[str, Any]] | Non
         tk = _text_key(r["text"])
         if tk in RULE_CACHE:
             cached_results[r["id"]] = RULE_CACHE[tk]
-        elif tk in _INFLIGHT:
-            await_inflight.append((r, _INFLIGHT[tk]))
+            stats["cache_hits"] += 1
         else:
-            fut: asyncio.Future[dict[str, Any] | None] = loop.create_future()
-            _INFLIGHT[tk] = fut
-            my_futures[tk] = fut
-            need_compile.append(r)
+            local_compiled = None
+            if os.getenv("DISABLE_LOCAL_PARSER") != "1":
+                local_compiled = try_compile_strict(r["text"])
+            if local_compiled is not None:
+                RULE_CACHE[tk] = local_compiled
+                cached_results[r["id"]] = local_compiled
+                stats["local_hits"] += 1
+            elif tk in _INFLIGHT:
+                await_inflight.append((r, _INFLIGHT[tk]))
+                stats["inflight_hits"] += 1
+            else:
+                fut: asyncio.Future[dict[str, Any] | None] = loop.create_future()
+                _INFLIGHT[tk] = fut
+                my_futures[tk] = fut
+                need_compile.append(r)
 
     if need_compile:
         try:
@@ -568,11 +604,13 @@ async def compile_ruleset(ruleset: dict[str, Any]) -> list[dict[str, Any]] | Non
             client = (
                 _HTTP_CLIENT
                 if _HTTP_CLIENT is not None
-                else httpx.AsyncClient(timeout=httpx.Timeout(connect=3.0, read=6.5, write=3.0, pool=3.0))
+                else httpx.AsyncClient(timeout=httpx.Timeout(connect=2.5, read=4.2, write=2.5, pool=2.5))
             )
+            now = time.monotonic()
+            budget = min(4.0, max(0.0, deadline_ts - now)) if deadline_ts is not None else 4.0
             try:
                 batch_outputs = await asyncio.gather(
-                    *(_compile_batch_with_cascade(client, b) for b in batches)
+                    *(_compile_batch_with_cascade(client, b, deadline_s=budget, stats=stats) for b in batches)
                 )
             finally:
                 if own_client:
@@ -584,6 +622,8 @@ async def compile_ruleset(ruleset: dict[str, Any]) -> list[dict[str, Any]] | Non
                         _INFLIGHT.pop(tk, None)
                         if not fut.done():
                             fut.set_result(None)
+                    stats["path"] = "failed"
+                    stats["compile_ms"] = round((time.monotonic() - t_start) * 1000.0, 1)
                     return None
                 for r in b:
                     tk = _text_key(r["text"])
@@ -601,10 +641,31 @@ async def compile_ruleset(ruleset: dict[str, Any]) -> list[dict[str, Any]] | Non
                     fut.set_result(None)
 
     for r, fut in await_inflight:
-        res = await asyncio.shield(fut)
+        if deadline_ts is not None:
+            rem = deadline_ts - time.monotonic()
+            try:
+                res = await asyncio.wait_for(asyncio.shield(fut), timeout=max(0.05, rem))
+            except asyncio.TimeoutError:
+                res = None
+        else:
+            res = await asyncio.shield(fut)
         if res is None:
+            stats["path"] = "failed"
+            stats["compile_ms"] = round((time.monotonic() - t_start) * 1000.0, 1)
             return None
         cached_results[r["id"]] = res
+
+    if stats["fallback_hits"] > 0:
+        stats["path"] = "fallback"
+    elif stats["llm_calls"] > 0:
+        stats["path"] = "llm"
+    elif stats["inflight_hits"] > 0:
+        stats["path"] = "inflight"
+    elif stats["local_hits"] > 0:
+        stats["path"] = "local"
+    else:
+        stats["path"] = "cache"
+    stats["compile_ms"] = round((time.monotonic() - t_start) * 1000.0, 1)
 
     compiled_list: list[dict[str, Any]] = []
     for r in enabled_rules:

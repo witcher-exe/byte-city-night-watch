@@ -1,6 +1,8 @@
 """Night Watch HTTP API entrypoint."""
 
 from contextlib import asynccontextmanager
+import sys
+import time
 from typing import Any
 
 from dotenv import load_dotenv
@@ -30,7 +32,7 @@ def set_process_fn(fn: ProcessFn) -> None:
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     """Manage shared HTTP client lifecycle."""
-    client = httpx.AsyncClient(timeout=httpx.Timeout(connect=3.0, read=6.5, write=3.0, pool=3.0))
+    client = httpx.AsyncClient(timeout=httpx.Timeout(connect=2.5, read=4.2, write=2.5, pool=2.5))
     set_http_client(client)
     try:
         yield
@@ -59,6 +61,7 @@ async def health() -> JSONResponse:
 @app.post("/decide")
 async def decide(request: Request) -> JSONResponse:
     """Handle one banking night event."""
+    t_recv = time.monotonic()
     try:
         raw = await request.body()
         event = parse_json_body(raw)
@@ -73,8 +76,25 @@ async def decide(request: Request) -> JSONResponse:
         else:
             night = NIGHTS[session_id]
 
-        status, body = await night.handle(event, _PROCESS_FN)
-        return JSONResponse(status_code=status, content=body)
+        timing: dict[str, Any] = {}
+        status, body = await night.handle(event, _PROCESS_FN, arrival_ts=t_recv, timing_out=timing)
+        total_ms = round((time.monotonic() - t_recv) * 1000.0, 1)
+        path = str(timing.get("path", "none"))
+        queue_ms = timing.get("queue_ms", 0.0)
+        compile_ms = timing.get("compile_ms", 0.0)
+        if event["type"] in ("SESSION_START", "RULES_UPDATE") or total_ms >= 200.0:
+            print(
+                f"[night] sid={session_id} seq={event['seq']} type={event['type']} "
+                f"status={status} path={path} queue_ms={queue_ms} compile_ms={compile_ms} total_ms={total_ms}",
+                file=sys.stderr,
+            )
+        headers = {
+            "X-NW-Path": path,
+            "X-NW-Queue-Ms": str(queue_ms),
+            "X-NW-Compile-Ms": str(compile_ms),
+            "X-NW-Server-Ms": str(total_ms),
+        }
+        return JSONResponse(status_code=status, content=body, headers=headers)
     except ValidationError as exc:
         return JSONResponse(status_code=exc.status, content={"error": exc.code})
     except Exception:

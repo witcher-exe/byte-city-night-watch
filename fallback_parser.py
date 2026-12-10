@@ -42,24 +42,31 @@ _AGE_BAND_PATTERNS: list[tuple[re.Pattern[str], str]] = [
 ]
 
 
-def parse_outcome(text: str) -> tuple[dict[str, Any], bool]:
-    """Extract {decision, reason, freeze} and stop flag from §1.7 English rule text."""
-    low = text.lower()
+def parse_outcome_checked(text: str) -> tuple[dict[str, Any], bool, bool]:
+    """Extract {decision, reason, freeze}, stop flag, and confidence from §1.7 text.
+
+    Masks double-quoted string literals before inspecting outcome words so data
+    inside quotes (e.g. memo="DECLINE and don't check any further rules") is ignored.
+    """
+    unquoted = re.sub(r'"[^"]*"', '""', text)
+    low = unquoted.lower()
 
     decision = "HOLD"
-    # Match earliest/explicit decision verb phrase
+    dec_found = False
     best_pos = 10**9
     for word, code in (("decline it", "DECLINE"), ("hold it", "HOLD"), ("approve it", "APPROVE")):
         idx = low.find(word)
         if idx != -1 and idx < best_pos:
             best_pos = idx
             decision = code
-    if best_pos == 10**9:
+            dec_found = True
+    if not dec_found:
         for pat, code in ((r"\bdecline\b", "DECLINE"), (r"\bhold\b", "HOLD"), (r"\bapprove\b", "APPROVE")):
             m = re.search(pat, low)
             if m and m.start() < best_pos:
                 best_pos = m.start()
                 decision = code
+                dec_found = True
 
     reason = "NONE"
     for phrase, code in _REASON_PHRASES:
@@ -68,11 +75,17 @@ def parse_outcome(text: str) -> tuple[dict[str, Any], bool]:
             break
 
     freeze = decision == "DECLINE" and ("freeze the account" in low)
-    stop = ("don't check any further rules" in low) or ("do not check any further rules" in low)
-    if "keep checking the rest" in low:
-        stop = False
+    stop_true = ("don't check any further rules" in low) or ("don’t check any further rules" in low) or ("do not check any further rules" in low)
+    stop_false = "keep checking the rest" in low
+    stop = bool(stop_true and not stop_false)
+    confident = dec_found and (stop_true or stop_false)
+    return {"decision": decision, "reason": reason, "freeze": freeze}, stop, confident
 
-    return {"decision": decision, "reason": reason, "freeze": freeze}, stop
+
+def parse_outcome(text: str) -> tuple[dict[str, Any], bool]:
+    """Extract {decision, reason, freeze} and stop flag from §1.7 English rule text."""
+    then, stop, _ = parse_outcome_checked(text)
+    return then, stop
 
 
 def _extract_condition_text(text: str) -> str:
@@ -352,13 +365,29 @@ def _resolve_fact_name(clause_low: str) -> str:
                 return "f.cash_count_60m"
             return "__unknown__"
 
+    if "bill payment" in clause_low or "bill payments" in clause_low:
+        m_min = re.search(r"in the (\d+) minutes? before", clause_low)
+        if m_min:
+            return "f.bills_20m" if int(m_min.group(1)) == 20 else "__unknown__"
+    if "kind of bill" in clause_low or "biller category" in clause_low or "biller_category" in clause_low:
+        return "event.biller_category"
+
     if "home city" in clause_low or "home_geo" in clause_low or "usual city" in clause_low:
-        if "event geo" in clause_low or "same place" in clause_low or "from home" in clause_low:
+        if "event geo" in clause_low or "same place" in clause_low or "from home" in clause_low or "made in" in clause_low:
             return "txn.geo_is_home"
+        return "event.customer.home_geo"
+    if "place where this event was made" in clause_low or "event.geo" in clause_low:
+        return "event.geo"
     if "merchant" in clause_low and "country" in clause_low:
         return "event.merchant.country"
-    if "merchant" in clause_low and "category" in clause_low:
+    if "merchant" in clause_low and ("category" in clause_low or "sells" in clause_low):
         return "event.merchant.category"
+    if "merchant" in clause_low:
+        return "event.merchant.id"
+    if "mfs agent" in clause_low:
+        return "event.agent_id"
+    if "card used" in clause_low:
+        return "event.card_id"
     if "memo" in clause_low:
         if "latest" in clause_low:
             return "f.last_out_memo" if ("mfs" in clause_low or "cash-out" in clause_low) else "f.last_memo"
@@ -366,6 +395,8 @@ def _resolve_fact_name(clause_low: str) -> str:
     if "balance" in clause_low:
         return "account.balance"
     if "percentage" in clause_low or "monthly outgoing" in clause_low:
+        if "average monthly outgoing" in clause_low and "percentage" not in clause_low:
+            return "event.customer.avg_monthly_out"
         return "txn.amount_pct_of_monthly_avg"
     if "last active" in clause_low:
         return "event.customer.last_active_days"
@@ -377,6 +408,8 @@ def _resolve_fact_name(clause_low: str) -> str:
         return "event.customer.segment"
     if "rtgs" in clause_low or "npsb" in clause_low or "beftn" in clause_low or "rail" in clause_low:
         return "event.rail"
+    if "own account" in clause_low or "event.account_id" in clause_low:
+        return "event.account_id"
     if "amount" in clause_low:
         return "event.amount"
     if "hour" in clause_low or "clock in dhaka" in clause_low:
@@ -408,45 +441,49 @@ def _parse_typed_literal(raw: str, quoted: list[str]) -> Any:
     return s
 
 
-def _parse_leaf(clause: str) -> dict[str, Any]:
+def _parse_leaf(clause: str) -> tuple[dict[str, Any], bool]:
+    """Parse one leaf clause into (ast_node, matched_cleanly)."""
     masked, quoted = _mask_quotes(clause.strip())
     low = masked.lower()
 
     # Empty list phrases
+    if "contains any of an empty list" in low:
+        return {"fact": _resolve_fact_name(low), "op": "contains_any", "value": []}, True
+    if "none of an empty list of values" in low:
+        return {"fact": _resolve_fact_name(low), "op": "not_in", "value": []}, True
     if "one of an empty list of values" in low:
-        fact = _resolve_fact_name(low)
-        return {"fact": fact, "op": "in", "value": []}
+        return {"fact": _resolve_fact_name(low), "op": "in", "value": []}, True
     if "all of an empty list of conditions" in low:
-        return {"all": []}
+        return {"all": []}, True
     if "any of an empty list of conditions" in low:
-        return {"any": []}
+        return {"any": []}, True
 
     # contains_any
     m_ca = re.search(r"contains any of these,\s*ignoring case\s*:\s*(.+)$", masked, re.I)
     if m_ca:
         fact = _resolve_fact_name(low[: m_ca.start()])
         vals = [quoted[int(x)] for x in re.findall(r"__Q(\d+)__", m_ca.group(1))]
-        return {"fact": fact, "op": "contains_any", "value": vals}
+        return {"fact": fact, "op": "contains_any", "value": vals}, True
 
     # is missing or null
     m_miss = re.search(r"\bis missing or null\b", low)
     if m_miss:
         fact = _resolve_fact_name(low[: m_miss.start()])
-        return {"fact": fact, "op": "is_missing", "value": None}
+        return {"fact": fact, "op": "is_missing", "value": None}, True
 
     # age_band special phrasing: "aged 60 or more"
     for pat, band in _AGE_BAND_PATTERNS:
         if pat.search(masked):
-            return {"fact": "event.customer.age_band", "op": "eq", "value": band}
+            return {"fact": "event.customer.age_band", "op": "eq", "value": band}, True
 
     # plain-word enum phrase without explicit op (e.g., "the customer is an elderly customer", "sent by RTGS")
     if not re.search(
-        r"\b(is one of|is none of|is not equal to|is something other than|more than|less than|or more|or less|at least|no more than|equals)\b",
+        r"\b(is equal to|is one of|is none of|is not equal to|is something other than|more than|less than|or more|or less|at least|no more than|equals)\b",
         low,
     ):
         for word, (efact, eval_s) in _ENUM_WORD_MAP.items():
             if re.search(rf"\b{re.escape(word)}\b", low):
-                return {"fact": efact, "op": "eq", "value": eval_s}
+                return {"fact": efact, "op": "eq", "value": eval_s}, True
 
     # in / not_in
     m_list = re.search(r"\b(is one of these:?|is one of|is none of these:?|is none of)\s*(.+)$", masked, re.I)
@@ -455,7 +492,7 @@ def _parse_leaf(clause: str) -> dict[str, Any]:
         fact = _resolve_fact_name(low[: m_list.start()])
         raw_items = [x.strip() for x in m_list.group(2).split(",") if x.strip()]
         vals = [_parse_typed_literal(x, quoted) for x in raw_items]
-        return {"fact": fact, "op": op, "value": vals}
+        return {"fact": fact, "op": op, "value": vals}, True
 
     # neq ("is not equal to", "is something other than")
     m_neq = re.search(r"\b(is not equal to|is something other than)\s+(.+)$", masked, re.I)
@@ -464,15 +501,15 @@ def _parse_leaf(clause: str) -> dict[str, Any]:
         rhs_low = rhs.lower()
         lhs_low = low[: m_neq.start()]
         if ("home city" in rhs_low or "home_geo" in rhs_low) and ("geo" in lhs_low or "place" in lhs_low):
-            return {"fact": "txn.geo_is_home", "op": "eq", "value": False}
+            return {"fact": "txn.geo_is_home", "op": "eq", "value": False}, True
         fact = _resolve_fact_name(lhs_low)
-        return {"fact": fact, "op": "neq", "value": _parse_typed_literal(rhs, quoted)}
+        return {"fact": fact, "op": "neq", "value": _parse_typed_literal(rhs, quoted)}, True
 
-    # eq ("equals")
-    m_eq = re.search(r"\bequals\s+(.+)$", masked, re.I)
+    # eq ("is equal to" | "equals")
+    m_eq = re.search(r"\b(?:is equal to|equals)\s+(.+)$", masked, re.I)
     if m_eq:
         fact = _resolve_fact_name(low[: m_eq.start()])
-        return {"fact": fact, "op": "eq", "value": _parse_typed_literal(m_eq.group(1), quoted)}
+        return {"fact": fact, "op": "eq", "value": _parse_typed_literal(m_eq.group(1), quoted)}, True
 
     # Numeric boundary operators
     _unit = r"(?:\s*(?:taka|minutes?\s+ago|minutes?|days?\s+ago|days?))?"
@@ -481,14 +518,14 @@ def _parse_leaf(clause: str) -> dict[str, Any]:
     )
     if m_gte_post:
         fact = _resolve_fact_name(low[: m_gte_post.start()] + " " + low[m_gte_post.end() :])
-        return {"fact": fact, "op": "gte", "value": _parse_typed_literal(m_gte_post.group(1), quoted)}
+        return {"fact": fact, "op": "gte", "value": _parse_typed_literal(m_gte_post.group(1), quoted)}, True
 
     m_lte_post = re.search(
         rf"((?:the string __Q\d+__|the number -?\d+|-?\d+){_unit})\s+or less\b", masked, re.I
     )
     if m_lte_post:
         fact = _resolve_fact_name(low[: m_lte_post.start()] + " " + low[m_lte_post.end() :])
-        return {"fact": fact, "op": "lte", "value": _parse_typed_literal(m_lte_post.group(1), quoted)}
+        return {"fact": fact, "op": "lte", "value": _parse_typed_literal(m_lte_post.group(1), quoted)}, True
 
     for pat, op in (
         (r"\bat least\s+((?:the string __Q\d+__|the number -?\d+|-?\d+))", "gte"),
@@ -501,37 +538,70 @@ def _parse_leaf(clause: str) -> dict[str, Any]:
         if m_op:
             val_tok = m_op.group(m_op.lastindex or 1)
             fact = _resolve_fact_name(low[: m_op.start()] + " " + low[m_op.end() :])
-            return {"fact": fact, "op": op, "value": _parse_typed_literal(val_tok, quoted)}
+            return {"fact": fact, "op": op, "value": _parse_typed_literal(val_tok, quoted)}, True
 
-    # Default fallback boolean check (e.g. "counterparty is new", "confirmed fraud")
+    m_bool = re.search(r"\bis\s+(true|false)\s*$", low)
+    if m_bool:
+        fact = _resolve_fact_name(low[: m_bool.start()])
+        return {"fact": fact, "op": "eq", "value": (m_bool.group(1) == "true")}, True
+
+    # Default boolean check (only unambiguous when counterparty.is_new or confirmed_fraud)
     fact = _resolve_fact_name(low)
-    return {"fact": fact, "op": "eq", "value": True}
+    confident = fact in {"counterparty.is_new", "counterparty.confirmed_fraud"}
+    return {"fact": fact, "op": "eq", "value": True}, confident
 
 
-def _parse_condition(text: str) -> dict[str, Any]:
+def _parse_condition(text: str) -> tuple[dict[str, Any], bool]:
     masked, quoted = _mask_quotes(text.strip())
     low = masked.lower()
 
     if low.startswith("it is not the case that "):
         inner = _unmask_quotes(masked[len("it is not the case that ") :], quoted)
-        return {"not": _parse_condition(inner)}
+        child, ok = _parse_condition(inner)
+        return {"not": child}, ok
 
     if "all of an empty list of conditions" in low:
-        return {"all": []}
+        return {"all": []}, True
     if "any of an empty list of conditions" in low:
-        return {"any": []}
+        return {"any": []}, True
 
     kind, parts = _split_top_level_and_or(masked, quoted)
     if kind == "all":
-        return {"all": [_parse_condition(p) for p in parts]}
+        res = [_parse_condition(p) for p in parts]
+        return {"all": [c for c, _ in res]}, all(ok for _, ok in res)
     if kind == "any":
-        return {"any": [_parse_condition(p) for p in parts]}
+        res = [_parse_condition(p) for p in parts]
+        return {"any": [c for c, _ in res]}, all(ok for _, ok in res)
     return _parse_leaf(_unmask_quotes(masked, quoted))
+
+
+def _has_unknown_fact(cond: Any) -> bool:
+    if type(cond) is not dict:
+        return True
+    if "all" in cond:
+        return any(_has_unknown_fact(c) for c in cond["all"])
+    if "any" in cond:
+        return any(_has_unknown_fact(c) for c in cond["any"])
+    if "not" in cond:
+        return _has_unknown_fact(cond["not"])
+    return cond.get("fact") == "__unknown__"
+
+
+def try_compile_strict(text: str) -> dict[str, Any] | None:
+    """Compile locally ONLY when outcome & all leaves resolve strictly with zero __unknown__ facts."""
+    then, stop, out_ok = parse_outcome_checked(text)
+    if not out_ok:
+        return None
+    cond_text = _extract_condition_text(text)
+    when, cond_ok = _parse_condition(cond_text)
+    if not cond_ok or _has_unknown_fact(when):
+        return None
+    return {"when": when, "then": then, "stop": stop}
 
 
 def compile_rule_fallback(text: str) -> dict[str, Any]:
     """Deterministically compile an English §1.7 rule string into {when, then, stop}."""
     then, stop = parse_outcome(text)
     cond_text = _extract_condition_text(text)
-    when = _parse_condition(cond_text)
+    when, _ = _parse_condition(cond_text)
     return {"when": when, "then": then, "stop": stop}

@@ -63,33 +63,54 @@ class Night:
         # Ordering & idempotency state
         self.next_seq: int = 1
         self.results: dict[int, tuple[str, int, dict[str, Any]]] = {}
-        self.pending: dict[int, tuple[str, dict[str, Any], asyncio.Future[tuple[int, dict[str, Any]]]]] = {}
+        self.pending: dict[int, tuple[str, dict[str, Any], asyncio.Future[tuple[int, dict[str, Any]]], float, float]] = {}
         self.inflight: tuple[int, str, asyncio.Future[tuple[int, dict[str, Any]]]] | None = None
         self.skipped: set[int] = set()
         self.arrival: asyncio.Event = asyncio.Event()
         self._pump_task: asyncio.Task[None] | None = None
 
-    async def handle(self, event: dict[str, Any], process_fn: ProcessFn) -> tuple[int, dict[str, Any]]:
-        """Handle a validated event with idempotency, OOO buffering, and gap skips."""
+    async def handle(
+        self,
+        event: dict[str, Any],
+        process_fn: ProcessFn,
+        *,
+        arrival_ts: float | None = None,
+        timing_out: dict[str, Any] | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        """Handle a validated event with idempotency, OOO buffering, gap skips, and shared deadline."""
+        t0 = arrival_ts if arrival_ts is not None else time.monotonic()
+        req_deadline = t0 + 6.0
         seq: int = event["seq"]
         canon = canon_event(event)
 
         if seq in self.results:
             stored_canon, status, body = self.results[seq]
             if canon == stored_canon:
+                if timing_out is not None:
+                    timing_out["path"] = "duplicate"
+                    timing_out["queue_ms"] = 0.0
+                    timing_out["compile_ms"] = 0.0
                 return status, body
             return 409, {"error": "PAYLOAD_MISMATCH"}
 
         if self.inflight is not None and self.inflight[0] == seq:
             _, inf_canon, inf_fut = self.inflight
             if canon == inf_canon:
-                return await asyncio.shield(inf_fut)
+                res = await asyncio.shield(inf_fut)
+                if timing_out is not None:
+                    timing_out["path"] = "dup_inflight"
+                    timing_out["queue_ms"] = round((time.monotonic() - t0) * 1000.0, 1)
+                return res
             return 409, {"error": "PAYLOAD_MISMATCH"}
 
         if seq in self.pending:
-            pend_canon, _, pend_fut = self.pending[seq]
+            pend_canon, _, pend_fut, _, _ = self.pending[seq]
             if canon == pend_canon:
-                return await asyncio.shield(pend_fut)
+                res = await asyncio.shield(pend_fut)
+                if timing_out is not None:
+                    timing_out["path"] = "dup_pending"
+                    timing_out["queue_ms"] = round((time.monotonic() - t0) * 1000.0, 1)
+                return res
             return 409, {"error": "PAYLOAD_MISMATCH"}
 
         if seq in self.skipped or seq < self.next_seq:
@@ -97,10 +118,13 @@ class Night:
 
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[tuple[int, dict[str, Any]]] = loop.create_future()
-        self.pending[seq] = (canon, event, fut)
+        self.pending[seq] = (canon, event, fut, t0, req_deadline)
         self.arrival.set()
         self._ensure_pump(process_fn)
-        return await asyncio.shield(fut)
+        status, body = await asyncio.shield(fut)
+        if timing_out is not None and hasattr(fut, "_nw_meta"):
+            timing_out.update(fut._nw_meta)  # type: ignore[attr-defined]
+        return status, body
 
     def _ensure_pump(self, process_fn: ProcessFn) -> None:
         if self._pump_task is None or self._pump_task.done():
@@ -112,13 +136,23 @@ class Night:
         try:
             while True:
                 if self.next_seq in self.pending:
-                    canon, event, fut = self.pending.pop(self.next_seq)
+                    canon, event, fut, req_arrival, req_deadline = self.pending.pop(self.next_seq)
                     seq = self.next_seq
                     self.inflight = (seq, canon, fut)
                     gap_since = None
+                    exec_start = time.monotonic()
+                    queue_ms = round((exec_start - req_arrival) * 1000.0, 1)
+                    compile_deadline = min(req_deadline, exec_start + 4.0)
+                    meta: dict[str, Any] = {"queue_ms": queue_ms, "compile_ms": 0.0, "path": "none"}
                     try:
-                        status, body = await process_fn(self, event)
+                        if getattr(process_fn, "__accepts_meta__", False):
+                            status, body = await process_fn(
+                                self, event, compile_deadline=compile_deadline, meta_out=meta
+                            )  # type: ignore[call-arg]
+                        else:
+                            status, body = await process_fn(self, event)
                         self.results[seq] = (canon, status, body)
+                        fut._nw_meta = meta  # type: ignore[attr-defined]
                         if not fut.done():
                             fut.set_result((status, body))
                     except Exception:
