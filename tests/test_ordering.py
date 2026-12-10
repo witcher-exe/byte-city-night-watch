@@ -149,9 +149,10 @@ async def test_duplicate_idempotency_and_payload_mismatch():
         r1a = await client.post("/decide", json=s)
         assert r1a.status_code == 200
 
-        # Duplicate SESSION_START with different received_at -> identical cached response
+        # Duplicate SESSION_START with different received_at + unlisted extra_note -> identical cached response
         s_dup = deepcopy(s)
         s_dup["received_at"] = "2026-12-10T22:00:59+06:00"
+        s_dup["extra_note"] = "retry-with-unlisted-field"
         r1b = await client.post("/decide", json=s_dup)
         assert r1b.status_code == 200
         assert r1b.json() == r1a.json()

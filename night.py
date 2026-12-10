@@ -9,12 +9,15 @@ import json
 import time
 from typing import Any
 
+from validate import sanitize_event
+
 ProcessFn = Callable[["Night", dict[str, Any]], Awaitable[tuple[int, dict[str, Any]]]]
 
 
 def canon_event(event: dict[str, Any]) -> str:
-    """Canonical JSON string excluding received_at, preserving strict JSON types."""
-    payload = {k: v for k, v in event.items() if k != "received_at"}
+    """Canonical JSON string of schema-listed fields excluding received_at."""
+    cleaned = sanitize_event(event)
+    payload = {k: v for k, v in cleaned.items() if k != "received_at"}
     return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
@@ -143,7 +146,7 @@ class Night:
                     exec_start = time.monotonic()
                     queue_ms = round((exec_start - req_arrival) * 1000.0, 1)
                     compile_deadline = min(req_deadline, exec_start + 4.0)
-                    meta: dict[str, Any] = {"queue_ms": queue_ms, "compile_ms": 0.0, "path": "none"}
+                    meta: dict[str, Any] = {"queue_ms": queue_ms, "compile_ms": 0.0, "process_ms": 0.0, "path": "none"}
                     try:
                         if getattr(process_fn, "__accepts_meta__", False):
                             status, body = await process_fn(
@@ -151,6 +154,7 @@ class Night:
                             )  # type: ignore[call-arg]
                         else:
                             status, body = await process_fn(self, event)
+                        meta["process_ms"] = round((time.monotonic() - exec_start) * 1000.0, 1)
                         self.results[seq] = (canon, status, body)
                         fut._nw_meta = meta  # type: ignore[attr-defined]
                         if not fut.done():

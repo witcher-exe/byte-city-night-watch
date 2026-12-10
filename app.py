@@ -1,6 +1,7 @@
 """Night Watch HTTP API entrypoint."""
 
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 import sys
 import time
 from typing import Any
@@ -62,6 +63,7 @@ async def health() -> JSONResponse:
 async def decide(request: Request) -> JSONResponse:
     """Handle one banking night event."""
     t_recv = time.monotonic()
+    arrival_utc = datetime.now(timezone.utc).isoformat()
     try:
         raw = await request.body()
         event = parse_json_body(raw)
@@ -82,16 +84,20 @@ async def decide(request: Request) -> JSONResponse:
         path = str(timing.get("path", "none"))
         queue_ms = timing.get("queue_ms", 0.0)
         compile_ms = timing.get("compile_ms", 0.0)
+        process_ms = timing.get("process_ms", 0.0)
         if event["type"] in ("SESSION_START", "RULES_UPDATE") or total_ms >= 200.0:
             print(
                 f"[night] sid={session_id} seq={event['seq']} type={event['type']} "
-                f"status={status} path={path} queue_ms={queue_ms} compile_ms={compile_ms} total_ms={total_ms}",
+                f"status={status} path={path} arrival={arrival_utc} "
+                f"queue_ms={queue_ms} compile_ms={compile_ms} process_ms={process_ms} total_ms={total_ms}",
                 file=sys.stderr,
             )
         headers = {
+            "X-NW-Arrival-Utc": arrival_utc,
             "X-NW-Path": path,
             "X-NW-Queue-Ms": str(queue_ms),
             "X-NW-Compile-Ms": str(compile_ms),
+            "X-NW-Process-Ms": str(process_ms),
             "X-NW-Server-Ms": str(total_ms),
         }
         return JSONResponse(status_code=status, content=body, headers=headers)
