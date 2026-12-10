@@ -125,22 +125,26 @@ def combine_matched_outcomes(
 
     best_decision = "APPROVE"
     best_sev = -1
+    for rule in matched:
+        dec = rule["then"]["decision"]
+        sev = DECISION_SEVERITY[dec]
+        if sev > best_sev:
+            best_sev = sev
+            best_decision = dec
+
     reasons: list[str] = []
     seen_reasons: set[str] = set()
     freeze_on_decline = False
 
     for rule in matched:
         then = rule["then"]
-        dec = then["decision"]
-        sev = DECISION_SEVERITY[dec]
-        if sev > best_sev:
-            best_sev = sev
-            best_decision = dec
+        if then["decision"] != best_decision:
+            continue
         reason = then["reason"]
         if reason != "NONE" and reason not in seen_reasons:
             seen_reasons.add(reason)
             reasons.append(reason)
-        if dec == "DECLINE" and then.get("freeze", False):
+        if best_decision == "DECLINE" and then.get("freeze", False):
             freeze_on_decline = True
 
     if not reasons:

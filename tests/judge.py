@@ -344,6 +344,8 @@ class OracleSession:
                     dec = max((r["then"]["decision"] for r in matched), key=lambda d: sev[d])
                     reasons = []
                     for r in matched:
+                        if r["then"]["decision"] != dec:
+                            continue
                         rc = r["then"]["reason"]
                         if rc != "NONE" and rc not in reasons:
                             reasons.append(rc)

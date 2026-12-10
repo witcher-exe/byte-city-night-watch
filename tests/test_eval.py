@@ -104,9 +104,22 @@ def test_empty_all_any_and_rule_combining():
         sorted_r, {"decision": "APPROVE", "reason": "NONE"}, lambda _: None
     )
     assert dec == "DECLINE"
-    assert reasons == ["MULE_ACTIVITY", "ACCOUNT_TAKEOVER"]  # NONE dropped, evaluation order
+    assert reasons == ["ACCOUNT_TAKEOVER"]  # only reasons from winning decision (DECLINE)
     assert matched_ids == ["R-A", "R-B", "R-C"]
     assert freeze is True
+
+
+def test_combine_multiple_winning_reasons_only():
+    dec, reasons, freeze = combine_matched_outcomes(
+        [
+            {"then": {"decision": "APPROVE", "reason": "NONE", "freeze": False}},
+            {"then": {"decision": "HOLD", "reason": "MULE_ACTIVITY", "freeze": False}},
+            {"then": {"decision": "HOLD", "reason": "CARD_TESTING", "freeze": False}},
+            {"then": {"decision": "HOLD", "reason": "MULE_ACTIVITY", "freeze": False}},
+        ],
+        {"decision": "APPROVE", "reason": "NONE"},
+    )
+    assert (dec, reasons, freeze) == ("HOLD", ["MULE_ACTIVITY", "CARD_TESTING"], False)
 
 
 def test_combine_all_none_reasons():
